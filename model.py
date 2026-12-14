@@ -9,6 +9,7 @@ from fairseq.modules import TransformerDecoderLayer, TransformerEncoderLayer
 from torch.nn.utils.rnn import pad_sequence
 from utils import Tokenizer
 from einops.layers.torch import Rearrange
+from contrastive import ProjectionHead, info_nce, target_ids_from_batch
 
 class PositionalEncoding(nn.Module):
 
@@ -245,7 +246,8 @@ class FC(torch.nn.Module):
 
 # MAin CLass
 class DeepDTAGen(torch.nn.Module):
-    def __init__(self, tokenizer):
+    def __init__(self, tokenizer, con_weight=0.0, con_dim=128, con_temp=0.1,
+                 con_mask_dup=True):
         super(DeepDTAGen, self).__init__()
         self.hidden_dim = 376
         self.max_len = 128
@@ -302,6 +304,41 @@ class DeepDTAGen(torch.nn.Module):
             Rearrange('batch_size h -> 1 batch_size h')
         )
 
+        # ------------------------------------------------------------------
+        # Contrastive components (FYP addition).
+        #
+        # These are declared LAST in __init__ and are only instantiated when
+        # con_weight > 0. Both details matter for the no-op guarantee:
+        #
+        #   * not instantiated at con_weight=0  -> no extra parameters, and
+        #     no RNG draws, so every other module initialises to exactly the
+        #     same values as the unmodified baseline;
+        #   * declared last -> even when they ARE created, they consume RNG
+        #     after everything else, so no earlier module shifts.
+        #
+        # Result: `--con_weight 0` reproduces the baseline bit-for-bit.
+        # ------------------------------------------------------------------
+        self.con_weight = con_weight
+        self.con_temp = con_temp
+        self.con_mask_dup = con_mask_dup
+        if con_weight > 0:
+            self.proj_drug = ProjectionHead(self.output_dim, con_dim)
+            self.proj_prot = ProjectionHead(self.output_dim, con_dim)
+        else:
+            self.proj_drug = None
+            self.proj_prot = None
+
+    def contrastive_loss(self, PMVO, Protein_vector, data):
+        """InfoNCE between projected drug and protein features."""
+        if self.con_weight <= 0:
+            return PMVO.new_zeros(())
+        tids = (target_ids_from_batch(data.target)
+                if self.con_mask_dup else None)
+        return info_nce(self.proj_drug(PMVO),
+                        self.proj_prot(Protein_vector),
+                        temperature=self.con_temp,
+                        target_ids=tids)
+
     def expand_then_fusing(self, z, pp_mask, vvs):
         # Expand and fuse latent variables
         zz = z
@@ -354,8 +391,12 @@ class DeepDTAGen(torch.nn.Module):
         
         Pridection = self.fc(PMVO, Protein_vector)
         lm_loss = F.cross_entropy(shifted_prediction_scores, targets, ignore_index=self.pad_value)
-        
-        return Pridection, prediction_scores, lm_loss, kl_loss
+
+        # FYP: contrastive term on the pre-stochastic features.
+        # Exactly zero (and allocation-free in the graph) when con_weight=0.
+        con_loss = self.contrastive_loss(PMVO, Protein_vector, data)
+
+        return Pridection, prediction_scores, lm_loss, kl_loss, con_loss
 
 
     def _generate(self, zzz, encoder_mask, random_sample, return_score=False):
