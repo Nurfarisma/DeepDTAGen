@@ -92,3 +92,32 @@ def info_nce(z_drug, z_prot, temperature=0.1, target_ids=None):
     loss_d2p = F.cross_entropy(logits, labels)
     loss_p2d = F.cross_entropy(logits.t(), labels)
     return 0.5 * (loss_d2p + loss_p2d)
+
+
+def triplet_info_nce(z_prot, z_pos, z_neg, temperature=0.1, valid=None):
+    """InfoNCE against explicitly constructed negatives.
+
+    z_prot : [B, D]     projected protein (the anchor)
+    z_pos  : [B, D]     projected drug that binds it
+    z_neg  : [B, k, D]  projected drugs that do not
+    valid  : [B] bool   anchors with a legitimate pair; others are dropped
+
+    Each anchor gets its own (1 + k) softmax: the true binder against its
+    own negatives. Unlike the in-batch version, no drug from another
+    anchor's row is used as a negative -- those would be unmeasured
+    pairs, which is exactly the assumption this is meant to avoid.
+
+    Returns a scalar averaged over valid anchors, or 0 if there are none.
+    """
+    if valid is not None:
+        if valid.sum() == 0:
+            return z_prot.new_zeros(())
+        z_prot, z_pos, z_neg = z_prot[valid], z_pos[valid], z_neg[valid]
+
+    pos_sim = (z_prot * z_pos).sum(-1, keepdim=True)          # [B, 1]
+    neg_sim = torch.bmm(z_neg, z_prot.unsqueeze(-1)).squeeze(-1)  # [B, k]
+
+    logits = torch.cat([pos_sim, neg_sim], dim=1) / temperature
+    labels = torch.zeros(logits.size(0), dtype=torch.long,
+                         device=logits.device)
+    return F.cross_entropy(logits, labels)

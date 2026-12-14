@@ -9,7 +9,8 @@ from fairseq.modules import TransformerDecoderLayer, TransformerEncoderLayer
 from torch.nn.utils.rnn import pad_sequence
 from utils import Tokenizer
 from einops.layers.torch import Rearrange
-from contrastive import ProjectionHead, info_nce, target_ids_from_batch
+from contrastive import (ProjectionHead, info_nce, triplet_info_nce,
+                         target_ids_from_batch)
 
 class PositionalEncoding(nn.Module):
 
@@ -130,6 +131,19 @@ class Encoder(torch.nn.Module):
         padding_mask = (d_node_features[:, :, 0].T == -999).bool()
         padded_sequence_with_encoding = d_node_features + self.pp_seg_encoding
         return padded_sequence_with_encoding, padding_mask
+
+    def drug_features(self, data):
+       """PMVO for a batch of drug graphs alone.
+
+       Mirrors the graph path in forward() exactly, but skips the VAE and
+       needs no protein conditioning -- used to embed negative drugs
+       without paying for a full forward pass on them.
+       """
+       x, edge_index, batch = data.x, data.edge_index, data.batch
+       h = self.Relu_activation(self.GraphConv1(x, edge_index))
+       h = self.Relu_activation(self.GraphConv2(h, edge_index))
+       h = self.Relu_activation(self.GraphConv3(h, edge_index))
+       return self.Drug_FCs(gmp(h, batch))
 
     def forward(self, data, con):
        x, edge_index, batch, num_nodes, affinity = data.x, data.edge_index, data.batch, data.c_size, data.y
@@ -334,16 +348,35 @@ class DeepDTAGen(torch.nn.Module):
             self.proj_drug = None
             self.proj_prot = None
 
-    def contrastive_loss(self, PMVO, Protein_vector, data):
-        """InfoNCE between projected drug and protein features."""
+    def contrastive_loss(self, PMVO, Protein_vector, data,
+                         neg_data=None, neg_valid=None):
+        """Contrastive term on the pre-stochastic features.
+
+        With neg_data: InfoNCE against explicitly constructed negatives
+        (the binding-aware strategies). Without: in-batch negatives,
+        which is the naive baseline.
+        """
         if self.con_weight <= 0:
             return PMVO.new_zeros(())
-        tids = (target_ids_from_batch(data.target)
-                if self.con_mask_dup else None)
-        return info_nce(self.proj_drug(PMVO),
-                        self.proj_prot(Protein_vector),
-                        temperature=self.con_temp,
-                        target_ids=tids)
+
+        z_drug = self.proj_drug(PMVO)
+        z_prot = self.proj_prot(Protein_vector)
+
+        if neg_data is None:
+            tids = (target_ids_from_batch(data.target)
+                    if self.con_mask_dup else None)
+            return info_nce(z_drug, z_prot,
+                            temperature=self.con_temp, target_ids=tids)
+
+        B, D = z_drug.shape
+        z_neg = self.proj_drug(self.encoder.drug_features(neg_data))
+        if z_neg.shape[0] % B != 0:
+            raise ValueError(
+                f"negative batch of {z_neg.shape[0]} is not a multiple "
+                f"of the anchor batch {B}")
+        k = z_neg.shape[0] // B
+        return triplet_info_nce(z_prot, z_drug, z_neg.view(B, k, D),
+                                temperature=self.con_temp, valid=neg_valid)
 
     def expand_then_fusing(self, z, pp_mask, vvs):
         # Expand and fuse latent variables
@@ -367,7 +400,7 @@ class DeepDTAGen(torch.nn.Module):
         z = torch.randn(1, self.hidden_dim).to(device)
         return z
 
-    def forward(self, data):
+    def forward(self, data, neg_data=None, neg_valid=None):
         # Process protein features through CNN
         Protein_vector, con = self.cnn(data)
         
@@ -400,7 +433,8 @@ class DeepDTAGen(torch.nn.Module):
 
         # FYP: contrastive term on the pre-stochastic features.
         # Exactly zero (and allocation-free in the graph) when con_weight=0.
-        con_loss = self.contrastive_loss(PMVO, Protein_vector, data)
+        con_loss = self.contrastive_loss(PMVO, Protein_vector, data,
+                                         neg_data, neg_valid)
 
         return Pridection, prediction_scores, lm_loss, kl_loss, con_loss
 

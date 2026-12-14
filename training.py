@@ -13,6 +13,8 @@ from FetterGrad import FetterGrad
 from torch_compat import allow_geometric_unpickling
 allow_geometric_unpickling()
 
+from negative_sampler import NegativeSampler, IndexedDataset
+
 from tqdm import tqdm
 import sys, os
 import time
@@ -34,7 +36,7 @@ else:
 """Train the DeepDTAGen model using the specified data and hyperparameters."""
 
 def train(model, device, train_loader, optimizer, mse_f, epoch, train_data, FLAGS,
-          con_weight=0.0, max_steps=None):
+          con_weight=0.0, max_steps=None, sampler=None, neg_k=1):
     model.train()
     con_loss = torch.zeros(())
 
@@ -44,7 +46,19 @@ def train(model, device, train_loader, optimizer, mse_f, epoch, train_data, FLAG
                 break
             optimizer.zero_grad()
             batch = data.batch.to(device)
-            Pridection, new_drug, lm_loss, kl_loss, con_loss = model(data.to(device))
+            data = data.to(device)
+
+            # Binding-aware negatives, when a strategy is active. Without a
+            # sampler the model falls back to in-batch negatives.
+            neg_batch = neg_valid = None
+            if sampler is not None and con_weight > 0:
+                neg_idx, neg_valid = sampler.sample(
+                    data.sample_idx.cpu().numpy(), k=neg_k)
+                neg_batch = sampler.negative_batch(neg_idx).to(device)
+                neg_valid = neg_valid.to(device)
+
+            Pridection, new_drug, lm_loss, kl_loss, con_loss = model(
+                data, neg_batch, neg_valid)
 
             mse_loss = mse_f(Pridection, data.y.view(-1, 1).float().to(device))
 
@@ -70,6 +84,8 @@ def train(model, device, train_loader, optimizer, mse_f, epoch, train_data, FLAG
                            KL=kl_loss.item(), LM=lm_loss.item())
             if con_weight > 0:
                 postfix["CON"] = con_loss.item()
+                if neg_valid is not None:
+                    postfix["valid"] = int(neg_valid.sum().item())
             t.set_postfix(**postfix)
         msg = (f"Epoch {epoch+1}, total loss={loss.item()}, MSE={mse_loss.item()}, "
                f"KL_loss={kl_loss.item()}, LM={lm_loss.item()}, CON={float(con_loss.detach()):.6f}")
@@ -91,8 +107,11 @@ def test(model, device, test_loader, dataset, FLAGS):
 
     with torch.no_grad():
         for i, data in enumerate(tqdm(test_loader)):
-            
-            Pridection, new_drug, lm_loss, kl_loss, con_loss = model(data.to(device))
+
+            # No negatives at eval time: the contrastive term is a training
+            # objective, and the test metrics are affinity-prediction only.
+            Pridection, new_drug, lm_loss, kl_loss, con_loss = model(
+                data.to(device))
 
             total_true = torch.cat((total_true, data.y.view(-1, 1).cpu()), 0)
             total_predict = torch.cat((total_predict, Pridection.cpu()), 0)   
@@ -147,6 +166,17 @@ def experiment(FLAGS, dataset, device, args=None):
         train_data = TestbedDataset(root="data", dataset=train_stem)
         test_data = TestbedDataset(root="data", dataset=test_stem)
 
+        # Binding-aware negative sampling (the FYP contribution).
+        # --neg-strategy none keeps the naive in-batch negatives.
+        sampler = None
+        neg_strategy = (args.neg_strategy if args else "none")
+        if neg_strategy != "none" and (args.con_weight if args else 0) > 0:
+            sampler = NegativeSampler(
+                train_data,
+                strong=args.neg_strong, weak=args.neg_weak,
+                strategy=neg_strategy, seed=seed)
+            train_data = IndexedDataset(train_data)
+
         # Prepare PyTorch mini-batches
         train_loader = DataLoader(train_data, batch_size=BATCH_SIZE, shuffle=True)
         test_loader = DataLoader(test_data, batch_size=BATCH_SIZE, shuffle=False)
@@ -162,7 +192,9 @@ def experiment(FLAGS, dataset, device, args=None):
         optimizer = FetterGrad(optim.Adam(model.parameters(), lr=LR))
         mse_f = nn.MSELoss()
 
-        msg = (f"con_weight={con_weight}, con_dim={args.con_dim if args else 128}, "
+        msg = (f"con_weight={con_weight}, neg_strategy={neg_strategy}, "
+               f"neg_k={args.neg_k if args else 1}, "
+               f"con_dim={args.con_dim if args else 128}, "
                f"con_temp={args.con_temp if args else 0.1}, "
                f"train_set={train_stem}, test_set={test_stem}")
         print(msg)
@@ -200,7 +232,9 @@ def experiment(FLAGS, dataset, device, args=None):
         for epoch in range(NUM_EPOCHS):
             model = train(model, device, train_loader, optimizer, mse_f, epoch,
                           train_data, FLAGS, con_weight=con_weight,
-                          max_steps=(args.max_steps if args else None))
+                          max_steps=(args.max_steps if args else None),
+                          sampler=sampler,
+                          neg_k=(args.neg_k if args else 1))
 
             if (epoch + 1) % eval_every == 0:
                 # Test model
@@ -246,6 +280,17 @@ def parse_args():
                    help="projection head output dimension")
     p.add_argument("--con_temp", type=float, default=0.1,
                    help="InfoNCE temperature")
+    p.add_argument("--neg-strategy", default="none",
+                   choices=["none", "within_target", "random_unobs",
+                            "random_safe"],
+                   help="how to build negatives. 'none' = in-batch "
+                        "negatives (the naive baseline).")
+    p.add_argument("--neg-k", type=int, default=1,
+                   help="negatives per anchor")
+    p.add_argument("--neg-strong", type=float, default=12.1,
+                   help="affinity at or above this is a strong binder")
+    p.add_argument("--neg-weak", type=float, default=11.2,
+                   help="affinity at or below this is a weak binder")
     p.add_argument("--no-mask-dup", action="store_true",
                    help="do NOT mask same-target rows out of in-batch "
                         "negatives (less correct, matches naive baselines)")
