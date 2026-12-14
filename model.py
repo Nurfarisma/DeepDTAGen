@@ -161,6 +161,12 @@ class Decoder(nn.Module):
                 'dropout': 0.1,
                 'decoder_normalize_before': True,
                 'decoder_ffn_embed_dim': ff_dim,
+                # fairseq sizes the cross-attention k/v projections from
+                # encoder_embed_dim. It is absent upstream, so newer fairseq
+                # falls back to its default of 512 while the memory tensor
+                # (zzz) is actually `dim` wide -> shape mismatch in
+                # encoder_attn.k_proj. State it explicitly.
+                'encoder_embed_dim': dim,
             })) for i in range(num_layer)
         ])
         self.layer_norm = nn.LayerNorm(dim)

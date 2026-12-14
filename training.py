@@ -7,6 +7,12 @@ from utils import *
 from model import DeepDTAGen
 from FetterGrad import FetterGrad
 
+# torch >= 2.6 refuses to unpickle PyG Data objects by default, which stops
+# TestbedDataset opening the authors' processed .pt files. No-op on torch 1.12
+# (the pinned TC1 environment).
+from torch_compat import allow_geometric_unpickling
+allow_geometric_unpickling()
+
 from tqdm import tqdm
 import sys, os
 import time
@@ -66,7 +72,7 @@ def train(model, device, train_loader, optimizer, mse_f, epoch, train_data, FLAG
                 postfix["CON"] = con_loss.item()
             t.set_postfix(**postfix)
         msg = (f"Epoch {epoch+1}, total loss={loss.item()}, MSE={mse_loss.item()}, "
-               f"KL_loss={kl_loss.item()}, LM={lm_loss.item()}, CON={float(con_loss):.6f}")
+               f"KL_loss={kl_loss.item()}, LM={lm_loss.item()}, CON={float(con_loss.detach()):.6f}")
         logging(msg, FLAGS)
     return model
 
@@ -163,7 +169,33 @@ def experiment(FLAGS, dataset, device, args=None):
         logging(msg, FLAGS)
 
         # Train model
+        # ------------------------------------------------------------------
+        # Re-seed AFTER the model is built, before training starts.
+        #
+        # Constructing the projection heads consumes RNG draws, so a
+        # con_weight>0 run would otherwise enter the training loop with the
+        # random stream in a different state than a con_weight=0 run: a
+        # different shuffle order, different dropout masks, different epsilon
+        # in reparameterize. The runs would then differ for reasons that have
+        # nothing to do with the contrastive loss, and no comparison between
+        # conditions would be clean.
+        #
+        # Re-seeding here aligns the data order and the noise across every
+        # condition, so differences come from the method and nothing else.
+        # ------------------------------------------------------------------
+        if args is None or not args.no_reseed:
+            torch.manual_seed(seed)
+            np.random.seed(seed)
+            random.seed(seed)
+            if torch.cuda.is_available():
+                torch.cuda.manual_seed_all(seed)
+            logging(f"re-seeded with {seed} after model construction", FLAGS)
+
         best_mse = float('inf')
+        # G and P are only produced by the eval branch. Upstream assumed it
+        # always runs (500 epochs, eval every 20); a short dev run never
+        # reaches it, so initialise them and guard the save below.
+        G = P = None
         eval_every = args.eval_every if args else 20
         for epoch in range(NUM_EPOCHS):
             model = train(model, device, train_loader, optimizer, mse_f, epoch,
@@ -188,8 +220,12 @@ def experiment(FLAGS, dataset, device, args=None):
         # Save estimated and true labels
         run_tag = (args.run_name if args and args.run_name else dataset)
         folder_path = "Affinities/"
-        np.savetxt(folder_path + f"estimated_labels_{run_tag}.txt", P)
-        np.savetxt(folder_path + f"true_labels_{run_tag}.txt", G)
+        if P is not None and G is not None:
+            np.savetxt(folder_path + f"estimated_labels_{run_tag}.txt", P)
+            np.savetxt(folder_path + f"true_labels_{run_tag}.txt", G)
+        else:
+            print("no evaluation ran, so no labels to save "
+                  "(use --eval-every 1 on short runs)")
 
         logging('Program finished', FLAGS)
 
@@ -228,6 +264,10 @@ def parse_args():
                    help="stop each epoch after N batches (debugging)")
     p.add_argument("--run-name", default=None,
                    help="tag for checkpoints and output files")
+    p.add_argument("--no-reseed", action="store_true",
+                   help="do NOT re-seed after building the model. Leave this "
+                        "off: re-seeding is what makes runs at different "
+                        "con_weight comparable.")
     return p.parse_args()
 
 

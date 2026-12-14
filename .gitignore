@@ -1,0 +1,17 @@
+# datasets - large, and reproducible from the authors' Drive link
+data/processed/
+*.pt
+*.rar
+
+# run outputs
+logs/
+saved_models/
+Affinities/
+negatives*/
+audit_out/
+
+# python
+__pycache__/
+*.pyc
+venv/
+.DS_Store
