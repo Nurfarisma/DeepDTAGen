@@ -122,8 +122,11 @@ def test(model, device, test_loader, dataset, FLAGS):
             rm2 = get_rm2(G, P)   
             auc_values = []
             for t in thresholds:
-                auc = get_aupr(np.int32(G > t), P)
-                auc_values.append(auc) 
+                # utils.get_aupr(predictions, true_labels, threshold) does
+                # its own binarisation. Upstream passed an already-binarised
+                # G as `predictions`, P as `true_labels`, and no threshold.
+                auc = get_aupr(P, G, t)
+                auc_values.append(auc)
             loss = lm_loss + kl_loss
             total_loss += loss.item() * data.num_graphs
     return total_loss, mse_loss, test_ci, rm2, auc_values, G, P
